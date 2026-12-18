@@ -14,6 +14,11 @@
 - [x] deny-by-default permission authority
 - [x] agent-bus and model-router skeletons
 - [x] automated unit/schema/service tests and QEMU acceptance harness
+- [x] GitHub Actions CI workflows (staged in `tools/github-workflows/` pending
+  maintainer activation), license allowlist gate, scheduled cargo audit
+- [x] goal cancellation, derived goal status, agent suspend/resume,
+  expiring permission grants, model-provider fallback + cost accounting,
+  atomic package installs
 - [ ] persistent disk installer and broad physical hardware coverage
 - [ ] production security hardening (not a Phase 1 claim)
 

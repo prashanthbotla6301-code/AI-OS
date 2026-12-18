@@ -122,7 +122,23 @@ pub struct Router {
 
 fn approx_tokens(text: &str) -> u64 {
     // ~4 chars per token; honest about being an approximation for Phase 1.
-    (text.chars().count() as u64 + 3) / 4
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+/// Cost in micro-currency units (1e-6 of the provider currency) for a
+/// request: tokens * (currency per 1M tokens) == micro-units, because
+/// cost_currency = tokens / 1e6 * rate and micros = currency * 1e6.
+/// Providers without configured rates cost 0 (the local echo provider).
+fn cost_micros(provider: &Provider, input_tokens: u64, output_tokens: u64) -> u64 {
+    let rate_in = provider.cost_per_mtok_in.unwrap_or(0.0);
+    let rate_out = provider.cost_per_mtok_out.unwrap_or(0.0);
+    ((input_tokens as f64) * rate_in + (output_tokens as f64) * rate_out).round() as u64
+}
+
+impl Default for Router {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Router {
@@ -223,16 +239,45 @@ impl Router {
             .filter(|p| p.enabled && p.capabilities.iter().any(|c| c == &capability))
             .collect();
         candidates.sort_by_key(|p| Self::kind_rank(p.kind, prefer));
-        let chosen = candidates
-            .first()
-            .copied()
-            .ok_or_else(|| format!("no enabled provider offers capability {capability:?}"))?;
 
-        if chosen.provider != "agentos" {
-            // Declared third-party/cloud model: refuse honestly in Phase 1.
+        // Fallback: walk the preference order and use the first provider
+        // that can actually serve the request in this build. Declared
+        // third-party/cloud providers are skipped (their backends arrive
+        // in Phase 2) instead of dead-ending the request when a usable
+        // local provider also offers the capability. If nothing usable
+        // exists, the error says exactly that — nothing is faked.
+        let mut skipped: Vec<String> = Vec::new();
+        let mut chosen: Option<&Provider> = None;
+        for candidate in candidates {
+            if candidate.provider == "agentos" {
+                chosen = Some(candidate);
+                break;
+            }
+            skipped.push(format!(
+                "{} ({}/{})",
+                candidate.id, candidate.provider, candidate.model
+            ));
+        }
+        let chosen = match chosen {
+            Some(provider) => provider,
+            None if !skipped.is_empty() => {
+                return Err(format!(
+                    "provider(s) [{}] are declared in the registry for capability {capability:?} but model backends arrive in Phase 2; nothing is faked",
+                    skipped.join(", ")
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "no enabled provider offers capability {capability:?}"
+                ));
+            }
+        };
+
+        let input_tokens = approx_tokens(&req.text);
+        if chosen.max_context_tokens > 0 && input_tokens > u64::from(chosen.max_context_tokens) {
             return Err(format!(
-                "provider {:?} ({}/{}) is declared in the registry but model backends arrive in Phase 2; nothing is faked",
-                chosen.id, chosen.provider, chosen.model
+                "input (~{input_tokens} tokens) exceeds provider {} context limit ({} tokens)",
+                chosen.id, chosen.max_context_tokens
             ));
         }
 
@@ -240,9 +285,9 @@ impl Router {
         // echo-1 deterministic completion
         let completion = mock_completion(&req.text);
         let usage = Usage {
-            input_tokens: approx_tokens(&req.text),
+            input_tokens,
             output_tokens: approx_tokens(&completion),
-            cost_micros: 0,
+            cost_micros: cost_micros(chosen, input_tokens, approx_tokens(&completion)),
         };
         let entry = self.usage.entry(chosen.id.clone()).or_default();
         entry.requests += 1;
@@ -390,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_cloud_provider_refuses_honestly() {
+    fn declared_cloud_provider_falls_back_to_local() {
         let mut r = Router::new();
         r.providers.push(Provider {
             id: "cloud-x".into(),
@@ -404,24 +449,98 @@ mod tests {
             max_context_tokens: 128000,
             enabled: true,
         });
-        // capability only the cloud provider offers
-        let err = r
+        // Even when cloud is *preferred*, the declarative-only cloud
+        // provider cannot serve yet, so routing falls back to the usable
+        // local provider instead of dead-ending.
+        let ok = r
             .route(&RouteRequest {
                 text: "hi".into(),
                 capability: Some("text.generate".into()),
                 prefer: Some("cloud".into()),
             })
-            .unwrap_err();
-        assert!(err.contains("Phase 2"), "must clearly refuse: {err}");
-        // local-first default still picks echo-mock for text.generate
-        let ok = r
+            .unwrap();
+        assert_eq!(ok.provider_id, "echo-mock");
+        assert_eq!(ok.provider_kind, ModelKind::Local);
+    }
+
+    #[test]
+    fn only_declared_provider_refuses_honestly() {
+        let mut r = Router::new();
+        r.providers.push(Provider {
+            id: "cloud-x".into(),
+            kind: ModelKind::Cloud,
+            provider: "openai".into(),
+            model: "gpt-future".into(),
+            endpoint: Some("https://api.example.com".into()),
+            capabilities: vec!["vision.analyze".into()],
+            cost_per_mtok_in: Some(1.0),
+            cost_per_mtok_out: Some(2.0),
+            max_context_tokens: 128000,
+            enabled: true,
+        });
+        // Capability ONLY the declared cloud provider offers: there is no
+        // usable fallback, so the error must say so clearly.
+        let err = r
             .route(&RouteRequest {
                 text: "hi".into(),
-                capability: Some("text.generate".into()),
+                capability: Some("vision.analyze".into()),
+                prefer: Some("cloud".into()),
+            })
+            .unwrap_err();
+        assert!(err.contains("Phase 2"), "must clearly refuse: {err}");
+        assert!(
+            err.contains("cloud-x"),
+            "must name the skipped provider: {err}"
+        );
+    }
+
+    #[test]
+    fn cost_accounting_uses_provider_rates() {
+        let mut r = Router::new();
+        r.providers.push(Provider {
+            id: "echo-priced".into(),
+            kind: ModelKind::Local,
+            provider: "agentos".into(),
+            model: "echo-priced-1".into(),
+            endpoint: None,
+            capabilities: vec!["text.priced".into()],
+            cost_per_mtok_in: Some(2.0),
+            cost_per_mtok_out: Some(3.0),
+            max_context_tokens: 8192,
+            enabled: true,
+        });
+        let resp = r
+            .route(&RouteRequest {
+                text: "abcd".into(),
+                capability: Some("text.priced".into()),
                 prefer: None,
             })
             .unwrap();
-        assert_eq!(ok.provider_id, "echo-mock");
+        let expected = ((resp.usage.input_tokens as f64) * 2.0
+            + (resp.usage.output_tokens as f64) * 3.0)
+            .round() as u64;
+        assert_eq!(resp.usage.cost_micros, expected);
+        assert!(resp.usage.cost_micros > 0);
+        let u = r.usage();
+        assert_eq!(
+            u["per_provider"]["echo-priced"]["cost_micros"],
+            serde_json::json!(expected)
+        );
+    }
+
+    #[test]
+    fn context_limit_is_enforced() {
+        let mut r = Router::new();
+        // echo-mock allows 8192 tokens (~32K chars at ~4 chars/token).
+        let huge = "a".repeat(64_000);
+        let err = r
+            .route(&RouteRequest {
+                text: huge,
+                capability: Some("text.echo".into()),
+                prefer: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("context limit"), "must cite the limit: {err}");
     }
 
     #[test]

@@ -61,6 +61,34 @@ fn main() {
             "agents.stop",
             serde_json::json!({"id": args[1]}),
         )),
+        "agent-suspend" if args.len() > 1 => pretty(call(
+            s::RUNTIME,
+            "agents.suspend",
+            serde_json::json!({"id": args[1]}),
+        )),
+        "agent-resume" if args.len() > 1 => pretty(call(
+            s::RUNTIME,
+            "agents.resume",
+            serde_json::json!({"id": args[1]}),
+        )),
+        "grant" if args.len() > 2 => {
+            // grant <subject> <permission> [read|write] [expires_in_secs]
+            let access = args.get(3).map(|a| a.as_str()).unwrap_or("write");
+            let mut params = serde_json::json!({
+                "subject": args[1],
+                "permission": args[2],
+                "access": access,
+            });
+            if let Some(secs) = args.get(4).and_then(|a| a.parse::<u64>().ok()) {
+                params["expires_at_ms"] = serde_json::json!(agentos_common::now_ms() + secs * 1000);
+            }
+            pretty(call(s::PERMISSIONS, "grants.grant", params));
+        }
+        "revoke" if args.len() > 2 => pretty(call(
+            s::PERMISSIONS,
+            "grants.revoke",
+            serde_json::json!({"subject": args[1], "permission": args[2]}),
+        )),
         "goal" if args.len() > 1 => pretty(call(
             s::ORCHESTRATOR,
             "goals.submit",
@@ -110,9 +138,15 @@ commands:
   agents                 list installed agents and lifecycle states
   agent-start <id>       start an agent (mock executor in Phase 1)
   agent-stop <id>        stop a running agent
+  agent-suspend <id>     suspend a running agent (resumable)
+  agent-resume <id>      resume a suspended agent (re-checks permissions)
   goal <text>            submit a goal to the orchestrator
+  goal-cancel <id>       cancel a goal and its non-terminal tasks
   goals | tasks          list goals / tasks
   perms | grants         permission policy / active grants
+  grant <subj> <perm> [read|write] [expires_in_secs]
+                         grant a permission (deny-by-default override)
+  revoke <subj> <perm>   revoke a previously granted permission
   models | route <text>  model providers / route a test request
   bus                    recent agent-bus traffic
   install <dir>          install a .agent package directory

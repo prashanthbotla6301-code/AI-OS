@@ -5,9 +5,9 @@
 //!
 //! * Requests:  `{"id":<u64>,"method":"<name>","params":{...}}\n`
 //! * Responses: `{"id":<u64>,"ok":true,"result":{...}}\n`
-//!              `{"id":<u64>,"ok":false,"error":{"code":<i32>,"message":"..."}}\n`
+//!   `{"id":<u64>,"ok":false,"error":{"code":<i32>,"message":"..."}}\n`
 //! * Server-pushed events (e.g. the agent bus):
-//!              `{"event":"<name>","params":{...}}\n`
+//!   `{"event":"<name>","params":{...}}\n`
 //!
 //! Why this instead of D-Bus/gRPC/other: it is kernel-native (no broker to
 //! install or crash), permissions are enforced by the filesystem on the socket
@@ -17,7 +17,7 @@
 //! Phase 1 and the envelope is trivially upgradable later.
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -189,7 +189,12 @@ fn serve_connection(stream: UnixStream, handler: Handler) -> std::io::Result<()>
     let mut stream = stream;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        // Bound the read itself, not just the post-read length check: a
+        // client that never sends a newline must not make the server buffer
+        // an unbounded line in memory. `Take` caps the bytes pulled from the
+        // socket at MAX_FRAME_BYTES + 1, which the check below then rejects.
+        let mut limited = reader.by_ref().take(MAX_FRAME_BYTES as u64 + 1);
+        let n = limited.read_line(&mut line)?;
         if n == 0 {
             return Ok(()); // client closed
         }
@@ -201,11 +206,7 @@ fn serve_connection(stream: UnixStream, handler: Handler) -> std::io::Result<()>
             return Ok(());
         }
         let resp = match serde_json::from_str::<RpcRequest>(&line) {
-            Ok(req) => {
-                let mut r = handler(req);
-                r.id = r.id.max(0);
-                r
-            }
+            Ok(req) => handler(req),
             Err(e) => RpcResponse::err(0, ERR_INVALID_PARAMS, format!("malformed request: {e}")),
         };
         let mut out = serde_json::to_string(&resp)?;
@@ -385,6 +386,45 @@ mod tests {
         assert_eq!(e2.code, ERR_UNKNOWN_METHOD);
         let r2 = c.call("ping", serde_json::json!({})).unwrap();
         assert_eq!(r2["n"], serde_json::json!(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_frame_rejected_without_unbounded_read() {
+        let dir = std::env::temp_dir().join(format!("agentos-ipc-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("big.sock");
+        let handler: Handler = Arc::new(|req| RpcResponse::ok(req.id, serde_json::json!({})));
+        let server_sock = sock.clone();
+        std::thread::spawn(move || {
+            let _ = serve(&server_sock, handler);
+        });
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Raw client: send one frame larger than the 1 MiB limit with no
+        // newline in the oversized region. The server must answer with an
+        // ERR_INVALID_PARAMS frame (and then close), having buffered at most
+        // MAX_FRAME_BYTES + 1 bytes rather than the whole line.
+        let raw = UnixStream::connect(&sock).unwrap();
+        let mut writer_stream = raw.try_clone().unwrap();
+        let payload = vec![b'a'; MAX_FRAME_BYTES + 2];
+        let writer = std::thread::spawn(move || writer_stream.write_all(&payload));
+        let mut reader = BufReader::new(raw.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let resp: RpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.map(|e| e.code),
+            Some(ERR_INVALID_PARAMS),
+            "oversized frame must be rejected as invalid params: {line}"
+        );
+        let _ = writer.join();
+        drop(raw);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

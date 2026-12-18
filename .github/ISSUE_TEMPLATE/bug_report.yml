@@ -1,0 +1,75 @@
+name: Bug report
+description: Report a reproducible problem with AgentOS (build, boot, or runtime)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please confirm this is **not** a security
+        vulnerability — for those, follow `SECURITY.md` and report privately.
+
+        A bug report without reproduction steps or logs will usually be
+        closed as "needs information", so please include as much as you can.
+  - type: input
+    id: commit
+    attributes:
+      label: AgentOS commit
+      description: Output of `git rev-parse HEAD` in your checkout.
+      placeholder: "e.g. c5aed827fa9254642a9a9c275435667957ba938e"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Build failure (host toolchain / scripts)
+        - ISO image build
+        - Boot failure (BIOS)
+        - Boot failure (UEFI)
+        - agentos-core / service supervision
+        - Permission manager
+        - Agent runtime / package manager
+        - AI orchestrator / model router / agent bus
+        - Desktop shell
+        - Tests / CI
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands you ran, in order.
+      placeholder: |
+        1. `make setup`
+        2. `make iso`
+        3. `make boot-test`
+        4. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include error output. For boot failures attach `build/test/serial-bios.log` / `serial-uefi.log` excerpts; for service failures attach the relevant section of `/var/log/agentos/*.log` (from the guest) or the CI log.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host environment
+      description: OS/distro, CPU/RAM if relevant, QEMU version (`qemu-system-x86_64 --version`), Rust version (`cargo --version`).
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Workarounds tried, related issues/PRs, screenshots of the framebuffer shell if relevant.

@@ -34,6 +34,10 @@ pub enum Key {
 }
 
 #[derive(Debug, Clone, Copy)]
+// Field layout mirrors the kernel `struct input_event` (see
+// INPUT_EVENT_SIZE below); tv_sec/tv_usec are timestamp fields the shell
+// parses but does not currently display.
+#[allow(dead_code)]
 pub struct InputEvent {
     pub tv_sec: i64,
     pub tv_usec: i64,
@@ -47,6 +51,8 @@ const INPUT_EVENT_SIZE: usize = 24; // timeval(16) + type(2) + code(2) + value(4
 pub struct InputDevice {
     _file: File,
     pub fd: i32,
+    /// Retained from device probing for future pointer/touch handling.
+    #[allow(dead_code)]
     pub is_pointer: bool,
     pub is_keyboard: bool,
     abs_max: (i32, i32),
@@ -54,6 +60,8 @@ pub struct InputDevice {
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
+// Layout mirrors the kernel `struct input_absinfo` used with EVIOCGABS.
+#[allow(dead_code)]
 struct AbsInfo {
     value: i32,
     minimum: i32,
@@ -72,11 +80,17 @@ pub struct Input {
     pub devices: Vec<InputDevice>,
     pub xres: i32,
     pub yres: i32,
+    /// Retained from device probing for future pointer handling.
+    #[allow(dead_code)]
     pub pointers_abs: bool,
     shift: bool,
     ctrl: bool,
 }
 
+// Event payloads are parsed unconditionally; some (pointer coordinates,
+// wheel/duplicate-key details) are not yet consumed by the shell and are
+// retained for future pointer handling.
+#[allow(dead_code)]
 pub enum Ev {
     Move(i32, i32),
     Button { left: bool, pressed: bool },
@@ -217,11 +231,11 @@ impl Input {
                                 _ => {
                                     if (pressed || ev.value == 2) && d.is_keyboard {
                                         let key = if self.ctrl {
-                                            keycode_to_key(code, false).and_then(|k| match k {
+                                            keycode_to_key(code, false).map(|k| match k {
                                                 Key::Char(c) => {
-                                                    Some(Key::Ctrl(c.to_ascii_lowercase() as u8))
+                                                    Key::Ctrl(c.to_ascii_lowercase() as u8)
                                                 }
-                                                other => Some(other),
+                                                other => other,
                                             })
                                         } else {
                                             keycode_to_key(code, self.shift)

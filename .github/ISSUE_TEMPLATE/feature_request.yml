@@ -1,0 +1,40 @@
+name: Feature request
+description: Propose a new capability or design change for AgentOS
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        AgentOS is a Phase 1 development system: agent package code does not
+        execute yet, and the security boundary is deliberately conservative.
+        Proposals that enable execution, networking, or weaker defaults must
+        include a threat-model sketch (see the last field).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / motivation
+      description: What can't you do today, or what is painful? Avoid proposing a solution before describing the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the change, which component(s) it touches (see docs/architecture.md), and any new IPC methods or package-format fields it needs.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and test plan
+      description: How would you (or a contributor) verify it works? IDEALLY name the exact commands, integration-test additions, or QEMU boot-test checks. Partial implementations are welcome if the limits are stated honestly.
+  - type: textarea
+    id: security
+    attributes:
+      label: Security considerations
+      description: "Required if this touches permissions, package execution, IPC authentication, networking, or the kernel config: what new trust is introduced, and how is it contained?"

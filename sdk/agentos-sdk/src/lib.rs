@@ -17,23 +17,27 @@ pub struct AgentBuilder {
 
 impl AgentBuilder {
     pub fn new(id: &str, name: &str, version: &str) -> Result<AgentBuilder, String> {
-        if !agentos_schema::permission::is_known("network") {
-            unreachable!()
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "format": "agentos",
+            "format_version": "1.0.0",
+            "id": id,
+            "name": name,
+            "version": version,
+            "developer": {},
+            "runtime": {"engine": "mock"},
+            "permissions": [],
+            "capabilities": [],
+        }))
+        .map_err(|e: serde_json::Error| e.to_string())?;
+        // Fail fast on a structurally invalid manifest (bad agent id,
+        // non-semver version, ...) instead of writing a package the OS
+        // package manager would reject at install time.
+        let report = agentos_schema::validate_manifest(&manifest);
+        if !report.valid() {
+            return Err(report.errors.join("; "));
         }
-        let _ = id;
         Ok(AgentBuilder {
-            manifest: serde_json::from_value(serde_json::json!({
-                "format": "agentos",
-                "format_version": "1.0.0",
-                "id": id,
-                "name": name,
-                "version": version,
-                "developer": {},
-                "runtime": {"engine": "mock"},
-                "permissions": [],
-                "capabilities": [],
-            }))
-            .map_err(|e: serde_json::Error| e.to_string())?,
+            manifest,
             permissions_file: Vec::new(),
             agent_json: serde_json::json!({
                 "entry": {"kind": "builtin:echo"},

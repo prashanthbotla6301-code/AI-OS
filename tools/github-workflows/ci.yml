@@ -1,0 +1,78 @@
+name: CI
+
+# Fast verification for every change: formatting, clippy, cargo check,
+# unit/schema/integration tests, and license compliance. The full kernel +
+# ISO + QEMU boot validation lives in image.yml (it needs a long kernel
+# build); release.yml reuses the same composite build/boot steps.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Format, clippy, and cargo check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, pinned 2026-12-18
+        with:
+          toolchain: "1.88.0"
+          components: rustfmt, clippy
+
+      # scripts/check.sh runs: bash -n on scripts, JSON parse, cargo fmt
+      # --check, cargo check, and cargo clippy (all components are installed
+      # above; rust-toolchain.toml also lists them for local development).
+      - name: Run repository checks
+        run: ./scripts/check.sh
+
+  test:
+    name: Build and test workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, pinned 2026-12-18
+        with:
+          toolchain: "1.88.0"
+
+      # scripts/test.sh builds all workspace binaries first (the integration
+      # test launches the real daemons), then runs the whole test suite with
+      # --locked against the pinned Cargo.lock.
+      - name: Build binaries and run tests
+        run: ./scripts/test.sh
+
+  license:
+    name: License compliance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, pinned 2026-12-18
+        with:
+          toolchain: "1.88.0"
+
+      # Fails if any crate in Cargo.lock is outside the permissive license
+      # allowlist documented in THIRD-PARTY-NOTICES.md. No network secrets
+      # are involved; cargo metadata reads only the local lockfile.
+      - name: Check dependency licenses
+        run: python3 scripts/license_check.py

@@ -1,0 +1,44 @@
+name: ISO build and QEMU boot test
+
+# Full image validation: build every Rust component, the pinned Linux
+# kernel, and the GRUB ISO, then boot it headlessly in QEMU under both
+# legacy BIOS and UEFI (OVMF), requiring the in-guest acceptance result
+# `[AGENTOS-TEST] RESULT: n/n PASSED` on the serial console.
+#
+# This is deliberately NOT run on every pull request: the kernel build
+# takes tens of minutes. It runs on pushes to main, weekly, on version
+# tags, manually, and as part of release.yml. Pull requests still get the
+# fast CI + dev-service integration tests (ci.yml).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  schedule:
+    # Sundays 04:00 UTC
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-boot:
+    name: Build ISO and boot-test (BIOS + UEFI)
+    runs-on: ubuntu-24.04
+    # Kernel build dominates; 120 minutes is generous headroom over the
+    # ~30-60 minutes observed/expected on 4-vCPU runners. A timeout here
+    # is a failure to investigate, not a flake to retry silently.
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build ISO and boot-test in QEMU
+        uses: ./.github/actions/build-boot
+        with:
+          boot-test: "true"

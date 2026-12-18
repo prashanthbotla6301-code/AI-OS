@@ -11,6 +11,9 @@ hardened.
   mock executor that changes lifecycle records and emits an event.
 - The permission set is explicit and deny-by-default. An absent grant is a
   denial; `ask` is also blocked because the Phase 1 consent UI does not exist.
+  Grants may carry an optional expiry (`expires_at_ms`); an expired grant
+  never satisfies a check and is reported distinctly from "never granted".
+  Grant and revoke operations are audit-logged to the permission-manager log.
 - Network, microphone, camera, GPU, process execution, settings, agent invoke,
   and memory permissions are not enabled by the shipped policy.
 - The runtime and most system services run as the unprivileged `agent` user in
@@ -18,7 +21,8 @@ hardened.
   initialization work.
 - Service sockets are group-scoped (`0660`, gid 1000 in the image). The IPC
   library refuses to replace a non-socket path and limits the protocol to
-  newline-delimited JSON frames.
+  newline-delimited JSON frames; servers bound frame reads to the 1 MiB cap
+  while reading, not only after a full line has been buffered.
 - Package traversal rejects symlinks, special files, invalid metadata, and
   packages over the Phase 1 file/byte limits.
 - Kernel modules and unrelated driver families are disabled in the pinned
@@ -57,7 +61,8 @@ The following are intentionally not hidden:
   signing key store, or signed package index;
 - `process`/`wasm` agents, network egress, resource cgroups, seccomp profiles,
   Landlock rules, and capability dropping for untrusted agents are not yet
-  implemented;
+  implemented (resource budgets are validated at start time but not yet
+  enforced with cgroups);
 - service config is trusted image input; a production update mechanism needs
   signed, atomic configuration updates.
 

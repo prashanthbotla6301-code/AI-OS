@@ -188,7 +188,7 @@ impl TermCore {
                 }
             }
             (_, b'm') => {
-                if params.is_empty() || params == &[0] {
+                if params.is_empty() || (params.len() == 1 && params[0] == 0) {
                     self.cur_fg = 7;
                     self.cur_bg = 0;
                     self.bold = false;
@@ -246,10 +246,8 @@ impl TermCore {
                         }
                         self.mode = Mode::Ground;
                         self.csi(&params, private, b);
-                    } else {
-                        if self.csi.len() < 32 {
-                            self.csi.push(b);
-                        }
+                    } else if self.csi.len() < 32 {
+                        self.csi.push(b);
                     }
                 }
                 Mode::Swallow => {
@@ -287,7 +285,7 @@ impl TermCore {
         }
         match b {
             0x1b => self.mode = Mode::Esc,
-            0x0a | 0x0b | 0x0c => self.lf(),
+            0x0a..=0x0c => self.lf(),
             0x0d => self.cr(),
             b'\t' => {
                 for _ in 0..(8 - (self.cur_col % 8)) {
@@ -521,7 +519,7 @@ mod tests {
         c.feed(b"hello");
         assert_eq!(c.cur_col, 5);
         c.feed(b" world!!!"); // exactly fills 10 then wraps? 10 wide: "hello worl" -> wrap at col 10
-        assert_eq!(c.grid[0 * 10 + 9].ch, 'l');
+        assert_eq!(c.grid[9].ch, 'l'); // row 0, col 9 of a 10-wide terminal
         assert!(c.cur_row >= 1 || c.cur_col < 10);
     }
 
@@ -530,11 +528,11 @@ mod tests {
         let mut c = core(20, 4);
         c.feed(b"abc\r\nxyz");
         assert_eq!(c.grid[0].ch, 'a');
-        assert_eq!(c.grid[1 * 20].ch, 'x');
+        assert_eq!(c.grid[20].ch, 'x'); // row 1, col 0 of a 20-wide terminal
         c.feed(b"\x08\x08");
         assert_eq!(c.cur_col, 1);
         c.feed(b"Q");
-        assert_eq!(c.grid[1 * 20 + 1].ch, 'Q');
+        assert_eq!(c.grid[21].ch, 'Q'); // row 1, col 1
     }
 
     #[test]

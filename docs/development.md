@@ -8,13 +8,14 @@ boundary; do not make every service a direct library call. Keep boot/image
 inputs under `rootfs`, `kernel`, and `scripts` and keep generated output under
 `build/`.
 
-The fixed development branch for this checkout is
-`arena/01a02cf3-ai-os`; do not create a second branch for local changes.
+Work on a topic branch (never directly on `main`); keep commits atomic
+and run the checks below before opening a pull request. See
+`CONTRIBUTING.md` for the full workflow.
 
 ## Fast feedback loop
 
 ```sh
-make check
+make check    # shell/JSON checks, rustfmt --check, cargo check, clippy -D warnings, license gate
 cargo test --workspace --all-targets --locked
 ```
 

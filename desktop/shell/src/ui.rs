@@ -46,6 +46,7 @@ impl Theme {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // ScrollTerminal/TerminalClear reserved (see below)
 pub enum Action {
     SwitchPanel(&'static str),
     OpenStatus,
@@ -107,6 +108,9 @@ pub struct Ctx<'a> {
     pub mouse: (i32, i32),
 }
 
+// 8 parameters is the established call shape across the shell panels;
+// grouping them into a style struct is a future shell refactor.
+#[allow(clippy::too_many_arguments)]
 pub fn button(
     ctx: &mut Ctx,
     x: i32,

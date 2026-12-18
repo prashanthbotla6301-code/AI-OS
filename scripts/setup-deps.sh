@@ -44,7 +44,7 @@ fi
 if command -v rustup >/dev/null 2>&1; then
     echo "[deps] ensuring the pinned Rust toolchain is available"
     rustup toolchain install 1.88.0 --profile minimal
-    rustup component add rustfmt --toolchain 1.88.0
+    rustup component add rustfmt clippy --toolchain 1.88.0
     if command -v musl-gcc >/dev/null 2>&1; then
         echo "[deps] adding optional static musl target"
         rustup target add x86_64-unknown-linux-musl --toolchain 1.88.0

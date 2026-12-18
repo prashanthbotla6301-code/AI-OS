@@ -55,7 +55,7 @@ impl AgentState {
             Ready => &[Starting, Blocked, Stopped],
             Starting => &[Running, Blocked, Failed],
             Running => &[Suspended, Stopping, Failed],
-            Suspended => &[Running, Stopping, Failed],
+            Suspended => &[Running, Stopping, Failed, Blocked],
             Stopping => &[Stopped, Failed],
             Stopped => &[Ready, Failed],
             Blocked => &[Ready, Stopped],
@@ -111,7 +111,7 @@ impl SandboxProfile {
         SandboxProfile {
             fs_roots: fs,
             network: net,
-            exec: exec,
+            exec,
             budget: ResourceBudget::default(),
         }
     }
@@ -145,6 +145,33 @@ pub trait Executor: Send + Sync {
     fn start(&self, rec: &mut AgentRecord) -> Result<(), String>;
     /// Stop a running agent.
     fn stop(&self, rec: &mut AgentRecord) -> Result<(), String>;
+    /// Suspend a running agent (state is retained; resumable).
+    fn suspend(&self, rec: &mut AgentRecord) -> Result<(), String>;
+    /// Resume a suspended agent. Callers must re-run the permission
+    /// precheck before resuming: grants may have been revoked while the
+    /// agent was suspended.
+    fn resume(&self, rec: &mut AgentRecord) -> Result<(), String>;
+}
+
+/// Validate a resource budget before an agent may start. Zero or absurd
+/// limits are configuration errors, not "unlimited": Phase 1 records
+/// budgets rather than enforcing them with cgroups, but a budget that
+/// cannot describe a runnable agent must fail closed at start time so
+/// Phase 2 enforcement inherits sane values.
+pub fn validate_budget(budget: &ResourceBudget) -> Result<(), String> {
+    if budget.mem_limit_mb == 0 || budget.mem_limit_mb > 16_384 {
+        return Err(format!(
+            "invalid resource budget: mem_limit_mb={} (want 1..=16384)",
+            budget.mem_limit_mb
+        ));
+    }
+    if budget.cpu_percent == 0 || budget.cpu_percent > 100 {
+        return Err(format!(
+            "invalid resource budget: cpu_percent={} (want 1..=100)",
+            budget.cpu_percent
+        ));
+    }
+    Ok(())
 }
 
 /// Phase 1 executor: performs NO code execution. It transitions state, emits a
@@ -174,6 +201,7 @@ impl Executor for MockExecutor {
         "mock"
     }
     fn start(&self, rec: &mut AgentRecord) -> Result<(), String> {
+        validate_budget(&rec.sandbox.budget)?;
         if rec.engine != agentos_schema::engine::MOCK {
             return Err(format!(
                 "engine {:?} cannot execute in Phase 1 (only \"mock\" runs, and it simulates work without executing agent code)",
@@ -187,6 +215,14 @@ impl Executor for MockExecutor {
     }
     fn stop(&self, rec: &mut AgentRecord) -> Result<(), String> {
         self.emit(rec, "stopped");
+        Ok(())
+    }
+    fn suspend(&self, rec: &mut AgentRecord) -> Result<(), String> {
+        self.emit(rec, "suspended");
+        Ok(())
+    }
+    fn resume(&self, rec: &mut AgentRecord) -> Result<(), String> {
+        self.emit(rec, "running");
         Ok(())
     }
 }
@@ -465,6 +501,47 @@ impl Service {
         rec.state_since_ms = now_ms();
         Ok(rec.clone())
     }
+
+    fn suspend_agent(&self, id: &str) -> Result<AgentRecord, String> {
+        let mut reg = self.registry.lock().unwrap();
+        match reg.get(id).map(|r| r.state) {
+            Some(AgentState::Running) => {}
+            Some(state) => return Err(format!("agent is {state:?}, not running")),
+            None => return Err(format!("unknown agent {id:?}")),
+        }
+        reg.set_state(id, AgentState::Suspended, None)?;
+        let rec = reg.get_mut(id).unwrap();
+        let _ = self.executor.suspend(rec);
+        // set_state already stamped state_since_ms for the transition.
+        Ok(rec.clone())
+    }
+
+    fn resume_agent(&self, id: &str) -> Result<AgentRecord, String> {
+        {
+            let reg = self.registry.lock().unwrap();
+            let rec = reg.get(id).ok_or_else(|| format!("unknown agent {id:?}"))?;
+            if rec.state != AgentState::Suspended {
+                return Err(format!("agent is {:?}, not suspended", rec.state));
+            }
+            // Re-run the permission gate: a grant revoked while the agent
+            // was suspended must block the resume (deny-by-default).
+            if let Err(problems) = self.gate.precheck(rec) {
+                let reason = problems.join("; ");
+                drop(reg);
+                self.registry
+                    .lock()
+                    .unwrap()
+                    .set_state(id, AgentState::Blocked, Some(reason.clone()))
+                    .ok();
+                return Err(reason);
+            }
+        }
+        let mut reg = self.registry.lock().unwrap();
+        reg.set_state(id, AgentState::Running, None)?;
+        let rec = reg.get_mut(id).unwrap();
+        let _ = self.executor.resume(rec);
+        Ok(rec.clone())
+    }
 }
 
 fn main() {
@@ -554,6 +631,38 @@ fn main() {
                         Err(e) => RpcResponse::err(req.id, agentos_ipc::ERR_INVALID_STATE, e),
                     }
                 }
+                "agents.suspend" => {
+                    let id = p["id"].as_str().unwrap_or_default().to_string();
+                    match svc.suspend_agent(&id) {
+                        Ok(r) => {
+                            RpcResponse::ok(req.id, serde_json::to_value(r).unwrap_or_default())
+                        }
+                        Err(e) => RpcResponse::err(req.id, agentos_ipc::ERR_INVALID_STATE, e),
+                    }
+                }
+                "agents.resume" => {
+                    let id = p["id"].as_str().unwrap_or_default().to_string();
+                    match svc.resume_agent(&id) {
+                        Ok(r) => {
+                            RpcResponse::ok(req.id, serde_json::to_value(r).unwrap_or_default())
+                        }
+                        Err(e) => {
+                            // A permission-blocked resume returns the record
+                            // alongside the error, mirroring agents.start.
+                            let state = svc
+                                .registry
+                                .lock()
+                                .unwrap()
+                                .get(&id)
+                                .map(|r| serde_json::to_value(r).unwrap_or_default());
+                            let mut result = serde_json::json!({ "error": e });
+                            if let Some(s) = state {
+                                result["agent"] = s;
+                            }
+                            RpcResponse::ok(req.id, result)
+                        }
+                    }
+                }
                 "agents.rescan" => {
                     RpcResponse::ok(req.id, serde_json::json!({ "agents": svc.rescan() }))
                 }
@@ -589,6 +698,10 @@ mod tests {
         assert!(Starting.can_transition(Running));
         assert!(Running.can_transition(Suspended));
         assert!(Suspended.can_transition(Running));
+        assert!(
+            Suspended.can_transition(Blocked),
+            "resume re-check failure blocks"
+        );
         assert!(Running.can_transition(Stopping));
         assert!(Stopping.can_transition(Stopped));
         assert!(Stopped.can_transition(Ready)); // restart
@@ -683,6 +796,54 @@ mod tests {
         };
         let err = exec.start(&mut rec).unwrap_err();
         assert!(err.contains("cannot execute in Phase 1"));
+    }
+
+    #[test]
+    fn suspend_resume_flow_and_budget_validation() {
+        // Budget validation: sane defaults pass, absurd values fail closed.
+        assert!(validate_budget(&ResourceBudget::default()).is_ok());
+        assert!(validate_budget(&ResourceBudget {
+            mem_limit_mb: 0,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_budget(&ResourceBudget {
+            cpu_percent: 0,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_budget(&ResourceBudget {
+            cpu_percent: 250,
+            ..Default::default()
+        })
+        .is_err());
+
+        // The mock executor refuses to start an agent with a broken budget
+        // and accepts suspend/resume lifecycle calls (bus is unreachable in
+        // tests; emit is fire-and-forget by design).
+        let exec = MockExecutor {
+            bus_socket: PathBuf::from("/nonexistent/bus.sock"),
+        };
+        let mut rec = AgentRecord {
+            id: "com.t.mock".into(),
+            name: "M".into(),
+            version: "1.0.0".into(),
+            capabilities: vec![],
+            requested_permissions: vec![],
+            engine: "mock".into(),
+            description: None,
+            install_path: "/tmp".into(),
+            state: AgentState::Starting,
+            state_since_ms: 0,
+            detail: None,
+            sandbox: SandboxProfile::phase1(None),
+        };
+        rec.sandbox.budget.cpu_percent = 0;
+        assert!(exec.start(&mut rec).is_err(), "zero cpu budget must refuse");
+        rec.sandbox.budget = ResourceBudget::default();
+        assert!(exec.start(&mut rec).is_ok());
+        assert!(exec.suspend(&mut rec).is_ok());
+        assert!(exec.resume(&mut rec).is_ok());
     }
 
     #[test]

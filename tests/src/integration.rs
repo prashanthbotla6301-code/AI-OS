@@ -32,7 +32,6 @@ fn bin(name: &str) -> PathBuf {
 struct DevCore {
     child: Child,
     run_dir: PathBuf,
-    state_dir: PathBuf,
 }
 
 impl Drop for DevCore {
@@ -104,11 +103,7 @@ fn spawn_dev_core() -> DevCore {
         .spawn()
         .expect("spawn agentos-core --dev");
 
-    DevCore {
-        child,
-        run_dir,
-        state_dir,
-    }
+    DevCore { child, run_dir }
 }
 
 fn repo_root() -> PathBuf {
@@ -122,10 +117,8 @@ fn wait_socket(core: &DevCore, name: &str, timeout: Duration) -> bool {
     let path = core.run_dir.join(name);
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if path.exists() {
-            if agentos_ipc::call(&path, "ping", serde_json::json!({})).is_ok() {
-                return true;
-            }
+        if path.exists() && agentos_ipc::call(&path, "ping", serde_json::json!({})).is_ok() {
+            return true;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -208,6 +201,23 @@ fn core_boots_services_and_full_pipeline_works() {
     )
     .unwrap();
     assert_eq!(started["state"], "Running", "{started}");
+    // 6b. suspend/resume (Phase 2): Running -> Suspended -> Running.
+    let suspended = call(
+        &core,
+        "runtime.sock",
+        "agents.suspend",
+        serde_json::json!({"id":"com.agentos.hello"}),
+    )
+    .unwrap();
+    assert_eq!(suspended["state"], "Suspended", "{suspended}");
+    let resumed = call(
+        &core,
+        "runtime.sock",
+        "agents.resume",
+        serde_json::json!({"id":"com.agentos.hello"}),
+    )
+    .unwrap();
+    assert_eq!(resumed["state"], "Running", "{resumed}");
     let stopped = call(
         &core,
         "runtime.sock",
@@ -271,6 +281,18 @@ fn core_boots_services_and_full_pipeline_works() {
     )
     .unwrap();
     assert!(goal["plan"]["tasks"].as_array().unwrap().len() >= 3);
+
+    // 9b. goal cancellation (Phase 2): the fresh goal cancels and its
+    // non-terminal tasks go with it.
+    let cancelled = call(
+        &core,
+        "orchestrator.sock",
+        "goals.cancel",
+        serde_json::json!({"id": goal["goal"]["id"]}),
+    )
+    .unwrap();
+    assert_eq!(cancelled["goal"]["status"], "Cancelled", "{cancelled}");
+    assert!(cancelled["cancelled_tasks"].as_u64().unwrap_or(0) >= 1);
 
     // 10. model routing: local echo-mock works, usage accounting
     let route = call(
@@ -337,9 +359,7 @@ fn core_boots_services_and_full_pipeline_works() {
         .unwrap()["pid"]
         .as_u64()
         .unwrap() as i32;
-    unsafe {
-        libc_kill(apm_pid);
-    }
+    libc_kill(apm_pid);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut recovered = false;
     while Instant::now() < deadline {
