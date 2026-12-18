@@ -92,7 +92,12 @@ The package manager installs to:
 ```
 
 The registry records the raw `manifest.json` SHA-256. `apm.verify` reports
-`ok` or `TAMPERED`; this is an integrity primitive, not a signature. Package
+`ok` or `TAMPERED` for the manifest digest and separately re-validates the
+whole installed tree (`package_valid` / `validation_errors`), so a swapped
+non-manifest file is detected too. This is an integrity primitive, not a
+signature. Installation is staged (`<store>/.staging-<id>-<rand>`) and
+renamed into place, so a failed copy or reinstall never leaves a
+half-installed package or destroys the previous version. Package
 signing, trusted developer keys, archives/store downloads, dependency solving,
 and rollback are roadmap work.
 

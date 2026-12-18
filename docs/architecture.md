@@ -65,7 +65,9 @@ Errors use a JSON-RPC-inspired code/message object. The agent bus can push:
 Sockets default to mode `0660`; the real initramfs assigns them to the
 `agentos` group (gid 1000), while development runs use the process user's
 ownership. Filesystem permissions are a transport boundary, not a substitute
-for future authenticated peer credentials.
+for future authenticated peer credentials. Frame reads are bounded while
+reading (1 MiB protocol cap), so a peer that never sends a newline cannot
+make a service buffer unbounded memory.
 
 This deliberately small protocol was selected because it needs no broker,
 works before a full userspace exists, is language-neutral, and can be inspected
@@ -77,15 +79,23 @@ the envelopes and service methods.
 - Core: `ping`, `status`, `services`, `service.restart`, `service.stop`,
   `config.get`, `config.set`, `sys.info`, `shutdown`, `reboot`.
 - Permissions: `permissions.list`, `policy.get`, `grants.list`,
-  `grants.grant`, `grants.revoke`, `permissions.check`.
+  `grants.grant` (optional `expires_at_ms`; expired grants never satisfy
+  checks and are reported distinctly), `grants.revoke`,
+  `permissions.check`. Grant/revoke are audit-logged to the service log.
 - Runtime: `agents.list`, `agents.get`, `agents.rescan`, `agents.start`,
-  `agents.stop`.
-- Orchestrator: `goals.submit`, `goals.list`, `plans.list`, `tasks.list`,
-  `tasks.update`.
+  `agents.stop`, `agents.suspend`, `agents.resume` (resume re-runs the
+  permission precheck before returning an agent to Running).
+- Orchestrator: `goals.submit`, `goals.get`, `goals.list`, `goals.cancel`
+  (cancels every non-terminal task), `plans.list`, `tasks.list`,
+  `tasks.update`. Goal status is derived from task states (all Done ->
+  Completed; all terminal with a failure -> Failed).
 - Bus: `bus.send`, `bus.recent`, `bus.subscribe`.
-- Models: `models.list`, `models.route`, `models.usage`.
-- Package manager: `apm.validate`, `apm.install`, `apm.list`, `apm.verify`,
-  `apm.uninstall`.
+- Models: `models.list`, `models.route` (preference-ordered provider
+  fallback to a usable provider; per-provider context-token limits;
+  usage costed from configured per-1M-token rates), `models.usage`.
+- Package manager: `apm.validate`, `apm.install` (staged copy renamed
+  into place atomically), `apm.list`, `apm.verify` (manifest digest plus
+  full package-tree re-validation), `apm.uninstall`.
 
 The request names and response structures are implemented next to each daemon
 and are exercised by workspace tests and the in-guest autotest.

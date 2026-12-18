@@ -80,8 +80,10 @@ silently changing the kernel.
 ## Tests and checks
 
 ```sh
-make check   # shell/JSON checks, rustfmt --check, and cargo check
+make check   # shell/JSON checks, rustfmt --check, cargo check, clippy -D warnings, license gate
 make test    # build bins, unit/schema/integration tests
+make clippy  # clippy alone
+make license # dependency license allowlist alone
 ```
 
 The service integration test starts the real compiled daemons in `--dev` mode,
