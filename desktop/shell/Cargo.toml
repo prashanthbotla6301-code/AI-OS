@@ -2,6 +2,7 @@
 name = "agentos-shell"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "AgentOS desktop shell: direct-rendering framebuffer UI (no X11/Wayland), terminal, file manager, settings, agent panels"
 
 [[bin]]

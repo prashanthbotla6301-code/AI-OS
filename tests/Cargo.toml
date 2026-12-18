@@ -2,6 +2,7 @@
 name = "agentos-tests"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "AgentOS integration tests: boots agentos-core in dev mode with all real services"
 
 [dependencies]

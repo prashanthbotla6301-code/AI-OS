@@ -162,6 +162,9 @@ pub fn draw_text(
 }
 
 /// Draw text clipped to max_w (truncates with an ellipsis).
+// 8 parameters is the established call shape across the shell panels;
+// grouping them into a style struct is a future shell refactor.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_text_clipped(
     fb: &mut Framebuffer,
     face: Face,

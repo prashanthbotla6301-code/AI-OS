@@ -50,7 +50,6 @@ pub struct App {
     pub install_entries: Vec<(String, bool, String)>, // (path, valid, report)
     pub shutdown_confirm: bool,
     pub frames: u64,
-    pub started: Instant,
     pub accent_hex: u32,
     pub paths: Paths,
 }
@@ -95,7 +94,6 @@ impl App {
             install_entries: Vec::new(),
             shutdown_confirm: false,
             frames: 0,
-            started: Instant::now(),
             accent_hex: 0x2dd4bf,
             paths: Paths::detect(),
         }
@@ -196,7 +194,7 @@ impl App {
         let label = format!("core {}/{} ●", running, snap.services.len().max(6));
         let w = font::text_width(Face::Sans, 12, &label) + 22;
         x -= w + 8;
-        let healthy = running == snap.services.len() && snap.services.len() > 0;
+        let healthy = running == snap.services.len() && !snap.services.is_empty();
         let dot = if healthy { t.ok } else { t.warn };
         self.fb.round_rect(x, 14, w, 24, 12, t.chip_bg);
         self.fb.circle(x + 12, 26, 4, dot);
@@ -675,7 +673,7 @@ impl App {
                 let mut raw: Vec<_> = rd.flatten().collect();
                 raw.sort_by_key(|e| {
                     (
-                        e.path().is_dir() == false,
+                        !e.path().is_dir(),
                         e.file_name().to_string_lossy().to_string(),
                     )
                 });
@@ -1771,6 +1769,8 @@ fn status_mark(status: &str) -> (&'static str, Color) {
         "Ready" => ("○", Color::hex(0x6366f1)),
         "Blocked" => ("⛔", Color::hex(0xf0564f)),
         "Failed" => ("✕", Color::hex(0xf0564f)),
+        "Cancelled" => ("⊘", Color::hex(0x8b98a5)),
+        "Pending" => ("…", Color::hex(0x8b98a5)),
         _ => ("•", Color::hex(0x8b98a5)),
     }
 }
@@ -1814,7 +1814,7 @@ pub fn civil_from_days(z: i64) -> (i64, u64, u64) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m as u64, d as u64)
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn fmt_uptime(s: u64) -> String {

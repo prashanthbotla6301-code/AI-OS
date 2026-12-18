@@ -23,6 +23,9 @@ pub struct Snapshot {
     pub goals: Vec<GoalRow>,
     pub tasks: Vec<TaskRow>,
     pub bus_recent: usize,
+    /// Mirrors the bus `denied` counter from its ping response; not yet
+    /// shown in a status panel.
+    #[allow(dead_code)]
     pub bus_denied: u64,
     pub models: Vec<(String, String, String)>, // id, kind, model
     pub permissions_policy: Value,
@@ -61,6 +64,9 @@ pub struct GoalRow {
 
 #[derive(Clone)]
 pub struct TaskRow {
+    /// Task identity from the orchestrator; kept with the row for
+    /// future task actions (cancel/update) from the shell.
+    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub capability: String,
@@ -105,15 +111,17 @@ impl Sampler {
             let mut last_cpu = cpu_sample();
 
             loop {
-                let mut out = Snapshot::default();
-                out.cpu_count = std::fs::read_dir("/sys/devices/system/cpu")
-                    .map(|d| {
-                        d.filter_map(|e| e.ok())
-                            .filter(|e| e.file_name().to_string_lossy().starts_with("cpu"))
-                            .count()
-                    })
-                    .unwrap_or(1)
-                    .max(1);
+                let mut out = Snapshot {
+                    cpu_count: std::fs::read_dir("/sys/devices/system/cpu")
+                        .map(|d| {
+                            d.filter_map(|e| e.ok())
+                                .filter(|e| e.file_name().to_string_lossy().starts_with("cpu"))
+                                .count()
+                        })
+                        .unwrap_or(1)
+                        .max(1),
+                    ..Default::default()
+                };
                 // memory
                 if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
                     for line in s.lines() {

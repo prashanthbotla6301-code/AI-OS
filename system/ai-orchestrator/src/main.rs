@@ -33,6 +33,18 @@ pub enum GoalStatus {
     Executing,
     Completed,
     Failed,
+    /// Operator/admin cancelled the goal; its non-terminal tasks were
+    /// cancelled with it. Terminal.
+    Cancelled,
+}
+
+impl GoalStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            GoalStatus::Completed | GoalStatus::Failed | GoalStatus::Cancelled
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,20 +64,24 @@ pub enum TaskStatus {
     Blocked, // e.g. requires a permission nobody granted
     Done,
     Failed,
+    /// Cancelled by an operator (via goals.cancel or tasks.update).
+    /// Terminal: a cancelled task is never resurrected implicitly.
+    Cancelled,
 }
 
 impl TaskStatus {
     pub fn can_transition(self, to: TaskStatus) -> bool {
         use TaskStatus::*;
         match self {
-            Pending => matches!(to, Ready | Blocked | Failed),
+            Pending => matches!(to, Ready | Blocked | Failed | Cancelled),
             // `Done` is accepted as an operator/mock completion in Phase 1;
             // a production dispatcher will require Ready -> Running -> Done.
-            Ready => matches!(to, Running | Done | Blocked | Failed),
-            Running => matches!(to, Done | Failed | Blocked),
-            Blocked => matches!(to, Pending | Ready | Failed),
+            Ready => matches!(to, Running | Done | Blocked | Failed | Cancelled),
+            Running => matches!(to, Done | Failed | Blocked | Cancelled),
+            Blocked => matches!(to, Pending | Ready | Failed | Cancelled),
             Done => false,
             Failed => matches!(to, Pending),
+            Cancelled => false,
         }
     }
 }
@@ -226,10 +242,15 @@ pub mod planners {
                 plan_id: plan_id.clone(),
                 title: title.to_string(),
                 capability: cap.map(str::to_string),
+                // Tasks with dependencies start Pending and are promoted to
+                // Ready by refresh_ready() once their deps complete; only
+                // dependency-free tasks start dispatchable.
                 status: if *blocked {
                     TaskStatus::Blocked
-                } else {
+                } else if deps.is_empty() {
                     TaskStatus::Ready
+                } else {
+                    TaskStatus::Pending
                 },
                 depends_on: deps
                     .iter()
@@ -430,11 +451,33 @@ pub struct Store {
 
 impl Store {
     pub fn load(path: Option<PathBuf>) -> Store {
-        let journal = path
+        let mut journal: Journal = path
             .as_ref()
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // The journal is on-disk state: never trust it blindly. Plans whose
+        // dependency graph is broken (duplicate ids, dangling/cyclic deps,
+        // wrong plan ownership) are dropped with a warning instead of being
+        // served to callers as if they were valid. Goals that referenced a
+        // dropped plan remain listed; their tasks simply no longer exist.
+        let before = journal.plans.len();
+        journal.plans.retain(|plan| match plan.validate_graph() {
+            Ok(()) => true,
+            Err(e) => {
+                agentos_common::warn(&format!(
+                    "dropping invalid stored plan {} (goal {}): {e}",
+                    plan.id, plan.goal_id
+                ));
+                false
+            }
+        });
+        if journal.plans.len() != before {
+            agentos_common::warn(&format!(
+                "goal journal: dropped {} invalid plan(s) on load",
+                before - journal.plans.len()
+            ));
+        }
         Store { journal, path }
     }
 
@@ -467,6 +510,90 @@ impl Store {
 
     pub fn goals(&self) -> Vec<Goal> {
         self.journal.goals.clone()
+    }
+
+    pub fn goal(&self, id: &str) -> Option<Goal> {
+        self.journal.goals.iter().find(|g| g.id == id).cloned()
+    }
+
+    /// Derive a goal's status from its plans' task states. Called after
+    /// every task update so goals actually reach terminal states:
+    /// all Done -> Completed; all terminal with a failure -> Failed;
+    /// all terminal with a cancellation (and no failure) -> Cancelled.
+    /// Non-terminal goals with no decisive evidence keep their status.
+    fn refresh_goal_status(&mut self, goal_id: &str) {
+        let tasks: Vec<&Task> = self
+            .journal
+            .plans
+            .iter()
+            .filter(|p| p.goal_id == goal_id)
+            .flat_map(|p| p.tasks.iter())
+            .collect();
+        if tasks.is_empty() {
+            return;
+        }
+        let derived = if tasks.iter().all(|t| t.status == TaskStatus::Done) {
+            Some(GoalStatus::Completed)
+        } else if tasks.iter().all(|t| {
+            matches!(
+                t.status,
+                TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+            )
+        }) {
+            if tasks.iter().any(|t| t.status == TaskStatus::Failed) {
+                Some(GoalStatus::Failed)
+            } else {
+                // All terminal, none failed, not all done => at least one
+                // task was cancelled.
+                Some(GoalStatus::Cancelled)
+            }
+        } else {
+            None
+        };
+        if let Some(status) = derived {
+            if let Some(goal) = self.journal.goals.iter_mut().find(|g| g.id == goal_id) {
+                if !goal.status.is_terminal() {
+                    goal.status = status;
+                }
+            }
+        }
+    }
+
+    /// Cancel a goal and every non-terminal task in its plans. Returns the
+    /// updated goal and how many tasks were cancelled. Cancelling an
+    /// already-terminal goal is an error.
+    pub fn cancel_goal(&mut self, id: &str) -> Result<(Goal, usize), String> {
+        let Some(index) = self.journal.goals.iter().position(|g| g.id == id) else {
+            return Err(format!("unknown goal {id:?}"));
+        };
+        if self.journal.goals[index].status.is_terminal() {
+            return Err(format!(
+                "goal {id} is already {:?} and cannot be cancelled",
+                self.journal.goals[index].status
+            ));
+        }
+        self.journal.goals[index].status = GoalStatus::Cancelled;
+        let mut cancelled = 0usize;
+        for plan in self.journal.plans.iter_mut().filter(|p| p.goal_id == id) {
+            for task in plan.tasks.iter_mut() {
+                if matches!(
+                    task.status,
+                    TaskStatus::Pending
+                        | TaskStatus::Ready
+                        | TaskStatus::Running
+                        | TaskStatus::Blocked
+                ) {
+                    task.status = TaskStatus::Cancelled;
+                    if task.note.is_none() {
+                        task.note = Some("cancelled: goal cancelled by operator".into());
+                    }
+                    cancelled += 1;
+                }
+            }
+        }
+        let goal = self.journal.goals[index].clone();
+        self.save();
+        Ok((goal, cancelled))
     }
     pub fn plans(&self) -> Vec<Plan> {
         self.journal.plans.clone()
@@ -509,6 +636,8 @@ impl Store {
         };
         // The mutable task borrow has ended before this second operation.
         self.journal.plans[index].refresh_ready();
+        let goal_id = self.journal.plans[index].goal_id.clone();
+        self.refresh_goal_status(&goal_id);
         self.save();
         Ok(result.expect("updated task result is present"))
     }
@@ -577,6 +706,48 @@ fn main() {
                         }),
                     );
                     RpcResponse::ok(req.id, serde_json::json!({ "goal": goal, "plan": plan }))
+                }
+                "goals.get" => {
+                    let id = p["id"].as_str().unwrap_or_default();
+                    match store.lock().unwrap().goal(id) {
+                        Some(g) => {
+                            RpcResponse::ok(req.id, serde_json::to_value(g).unwrap_or_default())
+                        }
+                        None => RpcResponse::err(
+                            req.id,
+                            agentos_ipc::ERR_NOT_FOUND,
+                            format!("unknown goal {id:?}"),
+                        ),
+                    }
+                }
+                "goals.cancel" => {
+                    let id = p["id"].as_str().unwrap_or_default().to_string();
+                    let result = store.lock().unwrap().cancel_goal(&id);
+                    match result {
+                        Ok((goal, cancelled_tasks)) => {
+                            let _ = agentos_ipc::call(
+                                &bus_socket,
+                                "bus.send",
+                                serde_json::json!({
+                                    "from": "system:orchestrator",
+                                    "to": "topic:goals",
+                                    "kind": "goal.cancelled",
+                                    "payload": { "goal_id": goal.id, "cancelled_tasks": cancelled_tasks }
+                                }),
+                            );
+                            RpcResponse::ok(
+                                req.id,
+                                serde_json::json!({ "goal": goal, "cancelled_tasks": cancelled_tasks }),
+                            )
+                        }
+                        Err(e) => {
+                            if e.starts_with("unknown goal") {
+                                RpcResponse::err(req.id, agentos_ipc::ERR_NOT_FOUND, e)
+                            } else {
+                                RpcResponse::err(req.id, agentos_ipc::ERR_INVALID_STATE, e)
+                            }
+                        }
+                    }
                 }
                 "goals.list" => RpcResponse::ok(
                     req.id,
@@ -776,6 +947,90 @@ mod tests {
         assert!(!Failed.can_transition(Running));
         assert!(Failed.can_transition(Pending));
         assert!(Blocked.can_transition(Ready));
+        // Cancellation edges (Phase 2).
+        assert!(Pending.can_transition(Cancelled));
+        assert!(Ready.can_transition(Cancelled));
+        assert!(Running.can_transition(Cancelled));
+        assert!(Blocked.can_transition(Cancelled));
+        assert!(
+            !Done.can_transition(Cancelled),
+            "completed work stays completed"
+        );
+        assert!(!Cancelled.can_transition(Pending), "Cancelled is terminal");
+        assert!(!Cancelled.can_transition(Cancelled));
+    }
+
+    #[test]
+    fn cancel_goal_cancels_non_terminal_tasks() {
+        let dir = std::env::temp_dir().join(format!("agentos-orch-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("goals.json");
+        let mut s = Store::load(Some(path.clone()));
+        let (g, p) = s.submit_goal("organize my files", &planners::MockPlanner);
+        let (cancelled, n) = s.cancel_goal(&g.id).unwrap();
+        assert_eq!(cancelled.status, GoalStatus::Cancelled);
+        assert_eq!(
+            n,
+            p.tasks.len(),
+            "every task of a fresh plan is non-terminal"
+        );
+        assert!(s.tasks().iter().all(|t| t.status == TaskStatus::Cancelled));
+        // Terminal goals cannot be cancelled again; unknown ids error too.
+        assert!(s.cancel_goal(&g.id).is_err());
+        assert!(s.cancel_goal("no-such-goal").is_err());
+        // Persistence: the cancelled goal and tasks survive a reload.
+        let s2 = Store::load(Some(path));
+        assert_eq!(s2.goal(&g.id).unwrap().status, GoalStatus::Cancelled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goal_completes_when_all_tasks_done() {
+        let mut s = Store::load(None);
+        let (g, _p) = s.submit_goal("summarize this document", &planners::MockPlanner);
+        // Walk the chain: mark the (single) Ready task Done until none remain.
+        for _ in 0..16 {
+            let next = s
+                .tasks()
+                .iter()
+                .find(|t| t.status == TaskStatus::Ready)
+                .map(|t| t.id.clone());
+            let Some(task_id) = next else { break };
+            s.update_task(&task_id, TaskStatus::Done, None).unwrap();
+        }
+        let done = s
+            .tasks()
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .count();
+        assert!(done > 0 && s.tasks().iter().all(|t| t.status == TaskStatus::Done));
+        assert_eq!(s.goal(&g.id).unwrap().status, GoalStatus::Completed);
+    }
+
+    #[test]
+    fn invalid_stored_plan_is_dropped_on_load() {
+        let dir = std::env::temp_dir().join(format!("agentos-orch-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("goals.json");
+        // Hand-corrupted journal: cyclic dependency graph a <-> b.
+        let journal = serde_json::json!({
+            "goals": [
+                {"id": "g1", "text": "loop forever", "created_at_ms": 1, "status": "Planned"}
+            ],
+            "plans": [
+                {"id": "p1", "goal_id": "g1", "created_at_ms": 1, "planner": "mock", "tasks": [
+                    {"id": "a", "plan_id": "p1", "title": "a", "status": "Pending", "depends_on": ["b"]},
+                    {"id": "b", "plan_id": "p1", "title": "b", "status": "Pending", "depends_on": ["a"]}
+                ]}
+            ]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&journal).unwrap()).unwrap();
+        let s = Store::load(Some(path));
+        assert!(s.plans().is_empty(), "cyclic stored plan must be dropped");
+        assert!(s.tasks().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

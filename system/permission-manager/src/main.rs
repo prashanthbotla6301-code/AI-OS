@@ -50,8 +50,19 @@ pub struct Grant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
     pub granted_at_ms: u64,
+    /// Optional expiry (epoch ms). When present and in the past, the grant
+    /// no longer satisfies any check. Grants persisted before this field
+    /// existed deserialize as non-expiring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl Grant {
+    pub fn expired_at(&self, now_ms: u64) -> bool {
+        self.expires_at_ms.map(|exp| exp <= now_ms).unwrap_or(false)
+    }
 }
 
 fn default_access() -> String {
@@ -181,13 +192,21 @@ impl Shared {
             ));
         }
         let st = self.0.lock().unwrap();
+        let now_ms = agentos_common::now_ms();
+        let mut expired_match = false;
         // 1. Grant lookup — an explicit grant satisfies if access level and
         //    optional resource scope match. `write` grant satisfies `read`.
+        //    Expired grants never satisfy; they are skipped (a later,
+        //    still-valid grant for the same subject may still allow).
         for g in &st.grants {
             if g.subject == subject
                 && permission_grant_satisfies(&g.permission, permission)
                 && agentos_schema::access::satisfies(&g.access, access)
             {
+                if g.expired_at(now_ms) {
+                    expired_match = true;
+                    continue;
+                }
                 match (&g.resource, resource) {
                     (None, _) => {
                         return Ok(CheckResult {
@@ -213,6 +232,9 @@ impl Shared {
         let reason = match decision {
             Decision::Allow => "allowed by system policy".to_string(),
             Decision::Ask => format!("permission {permission} requires user consent, which is not available in Phase 1; treat as blocked"),
+            Decision::Deny if expired_match => format!(
+                "grant for subject {subject:?} permission {permission} has expired; treated as no grant (deny-by-default)"
+            ),
             Decision::Deny => format!("no grant for subject {subject:?}; permission {permission} is deny-by-default"),
         };
         Ok(CheckResult { decision, reason })
@@ -231,12 +253,32 @@ impl Shared {
         if !valid_resource(g.resource.as_deref()) {
             return Err("resource must be an absolute path without '..'".into());
         }
+        if let Some(exp) = g.expires_at_ms {
+            if exp <= g.granted_at_ms {
+                return Err("expires_at_ms must be in the future".into());
+            }
+        }
         let mut st = self.0.lock().unwrap();
         st.grants.retain(|x| {
             !(x.subject == g.subject && x.permission == g.permission && x.resource == g.resource)
         });
+        let audit = format!(
+            "audit: grants.grant subject={} permission={} access={} resource={} expires_at_ms={} note={:?}",
+            g.subject,
+            g.permission,
+            g.access,
+            g.resource.as_deref().unwrap_or("-"),
+            g.expires_at_ms
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
+            g.note
+        );
         st.grants.push(g);
-        st.save()
+        let result = st.save();
+        if result.is_ok() {
+            agentos_common::info(&audit);
+        }
+        result
     }
 
     pub fn revoke(&self, subject: &str, permission: &str) -> Result<usize, String> {
@@ -249,6 +291,9 @@ impl Shared {
             .retain(|g| !(g.subject == subject && g.permission == permission));
         let removed = before - st.grants.len();
         st.save()?;
+        agentos_common::info(&format!(
+            "audit: grants.revoke subject={subject} permission={permission} removed={removed}"
+        ));
         Ok(removed)
     }
 
@@ -333,6 +378,7 @@ fn main() {
                         access: p["access"].as_str().unwrap_or("write").to_string(),
                         resource: p["resource"].as_str().map(str::to_string),
                         granted_at_ms: agentos_common::now_ms(),
+                        expires_at_ms: p["expires_at_ms"].as_u64(),
                         note: p["note"].as_str().map(str::to_string),
                     };
                     match shared.grant(g) {
@@ -413,6 +459,7 @@ mod tests {
             access: "read".into(),
             resource: Some("/home/agent/downloads".into()),
             granted_at_ms: 1,
+            expires_at_ms: None,
             note: None,
         })
         .unwrap();
@@ -471,6 +518,7 @@ mod tests {
             access: "write".into(),
             resource: None,
             granted_at_ms: 1,
+            expires_at_ms: None,
             note: None,
         })
         .unwrap();
@@ -486,6 +534,64 @@ mod tests {
         let dir = tmp("unknown");
         let s = Shared::new(&dir, &dir);
         assert!(s.check("x", "filesystem.root", "write", None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_grant_denies_with_expiry_reason() {
+        let dir = tmp("expired");
+        let s = Shared::new(&dir, &dir);
+        // granted_at_ms=1 / expires_at_ms=2 are both far in the past relative
+        // to the real clock used by check(), so this grant is born expired
+        // in wall-clock terms while passing grant()'s future-relative check.
+        s.grant(Grant {
+            subject: "com.old.agent".into(),
+            permission: perm::NETWORK.into(),
+            access: "write".into(),
+            resource: None,
+            granted_at_ms: 1,
+            expires_at_ms: Some(2),
+            note: None,
+        })
+        .unwrap();
+        let r = s
+            .check("com.old.agent", perm::NETWORK, "write", None)
+            .unwrap();
+        assert_eq!(r.decision, Decision::Deny);
+        assert!(r.reason.contains("expired"), "reason: {}", r.reason);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_expiry_grant_allows_and_past_expiry_is_rejected() {
+        let dir = tmp("future-expiry");
+        let s = Shared::new(&dir, &dir);
+        let now = agentos_common::now_ms();
+        s.grant(Grant {
+            subject: "com.temp.agent".into(),
+            permission: perm::NETWORK.into(),
+            access: "write".into(),
+            resource: None,
+            granted_at_ms: now,
+            expires_at_ms: Some(now + 3_600_000),
+            note: None,
+        })
+        .unwrap();
+        let r = s
+            .check("com.temp.agent", perm::NETWORK, "write", None)
+            .unwrap();
+        assert_eq!(r.decision, Decision::Allow);
+        // expires_at_ms at or before granted_at_ms is a malformed grant.
+        let bad = Grant {
+            subject: "com.temp.agent".into(),
+            permission: perm::NETWORK.into(),
+            access: "write".into(),
+            resource: None,
+            granted_at_ms: now,
+            expires_at_ms: Some(now),
+            note: None,
+        };
+        assert!(s.grant(bad).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

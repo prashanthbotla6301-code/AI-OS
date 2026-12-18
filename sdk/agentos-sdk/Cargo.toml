@@ -2,6 +2,7 @@
 name = "agentos-sdk"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "AgentOS Agent SDK: build, validate and stage .agent packages for AgentOS"
 
 [[bin]]

@@ -387,7 +387,7 @@ impl Supervisor {
                     name, rt.restarts, "∞",
                 ));
                 rt.state = SvcState::Backoff;
-                rt.next_spawn = Some(Instant::now() + Duration::from_secs(delay as u64));
+                rt.next_spawn = Some(Instant::now() + Duration::from_secs(delay));
                 rt.stable_since = None;
                 return;
             }

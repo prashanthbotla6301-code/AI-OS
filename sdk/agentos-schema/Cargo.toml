@@ -2,6 +2,7 @@
 name = "agentos-schema"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "AgentOS .agent package format: canonical types, validation, JSON Schema companion"
 
 [dependencies]

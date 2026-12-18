@@ -2,6 +2,7 @@
 name = "agentos-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "AgentOS Core: PID 1 system initialization, service lifecycle, configuration, state, IPC coordination"
 
 [lib]

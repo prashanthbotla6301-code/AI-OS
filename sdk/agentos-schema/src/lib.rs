@@ -290,8 +290,7 @@ pub fn validate_manifest(m: &Manifest) -> ValidationReport {
     if let Some(min) = &m.runtime.min_agentos {
         if !strict_numeric_semver(min) {
             r.error(format!(
-                "runtime.min_agentos must be numeric semver MAJOR.MINOR.PATCH (got {:?})",
-                min
+                "runtime.min_agentos must be numeric semver MAJOR.MINOR.PATCH (got {min:?})"
             ));
         }
     }
@@ -315,8 +314,7 @@ pub fn validate_manifest(m: &Manifest) -> ValidationReport {
     for c in &m.capabilities {
         if !valid_capability(c) {
             r.error(format!(
-                "invalid capability {:?} (lowercase letters, digits, '.', '-', max 64)",
-                c
+                "invalid capability {c:?} (lowercase letters, digits, '.', '-', max 64)"
             ));
         }
     }
@@ -327,8 +325,8 @@ pub fn validate_manifest(m: &Manifest) -> ValidationReport {
     }
     match &m.runtime.engine {
         None => r.warning("runtime.engine missing; defaulting to \"mock\""),
-        Some(e) if !engine::is_known(e) => r.error(format!("unknown runtime.engine {:?} (known: {:?})", e, engine::ALL)),
-        Some(e) if e != engine::MOCK => r.warning(format!("runtime.engine {:?} installs but will NOT execute in Phase 1 (only \"mock\" runs, in the mock executor)", e)),
+        Some(e) if !engine::is_known(e) => r.error(format!("unknown runtime.engine {e:?} (known: {:?})", engine::ALL)),
+        Some(e) if e != engine::MOCK => r.warning(format!("runtime.engine {e:?} installs but will NOT execute in Phase 1 (only \"mock\" runs, in the mock executor)")),
         _ => {}
     }
     r

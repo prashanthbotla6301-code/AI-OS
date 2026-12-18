@@ -19,7 +19,7 @@ use agentos_common::{new_id, now_ms};
 use agentos_ipc::{Event, RpcRequest, RpcResponse};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -132,29 +132,36 @@ impl Bus {
         if env.ts_ms == 0 {
             env.ts_ms = now_ms();
         }
-        // deliver
+        // Deliver, pruning subscribers whose write fails (peer closed its
+        // subscription socket). Retaining dead subscribers forever would
+        // leak fds and retry doomed writes on every message.
         let mut delivered = 0;
-        for s in self.subscribers.iter_mut() {
+        self.subscribers.retain_mut(|s| {
             let wants = match &s.filters {
                 None => true,
                 Some(fs) => fs.iter().any(|f| filter_matches(f, &env)),
             };
-            if wants {
-                let ev = Event {
-                    event: "bus.deliver".into(),
-                    params: serde_json::to_value(&env).unwrap_or_default(),
-                };
-                let mut line = serde_json::to_string(&ev).unwrap_or_default();
-                line.push('\n');
-                if s.stream
-                    .write_all(line.as_bytes())
-                    .and_then(|_| s.stream.flush())
-                    .is_ok()
-                {
-                    delivered += 1;
-                }
+            if !wants {
+                return true;
             }
-        }
+            let ev = Event {
+                event: "bus.deliver".into(),
+                params: serde_json::to_value(&env).unwrap_or_default(),
+            };
+            let mut line = serde_json::to_string(&ev).unwrap_or_default();
+            line.push('\n');
+            match s
+                .stream
+                .write_all(line.as_bytes())
+                .and_then(|_| s.stream.flush())
+            {
+                Ok(()) => {
+                    delivered += 1;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
         self.delivered += delivered as u64;
         self.recent.push_back(env.clone());
         while self.recent.len() > RECENT_CAP {
@@ -207,7 +214,13 @@ fn handle_conn(stream: UnixStream, bus: Arc<SharedBus>) -> std::io::Result<()> {
     let mut writer = stream;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        // Bound the read itself (see agentos-ipc::serve_connection): a
+        // client that never sends a newline must not make the bus buffer
+        // an unbounded line waiting for the length check below.
+        let mut limited = reader
+            .by_ref()
+            .take(agentos_ipc::MAX_FRAME_BYTES as u64 + 1);
+        let n = limited.read_line(&mut line)?;
         if n == 0 {
             return Ok(());
         }
@@ -386,5 +399,32 @@ mod tests {
         assert_eq!(bus.recent(RECENT_CAP + 10).len(), RECENT_CAP);
         // newest first
         assert_eq!(bus.recent(1)[0].id, format!("e{}", RECENT_CAP + 49));
+    }
+
+    #[test]
+    fn dead_subscribers_are_pruned_on_delivery() {
+        let mut bus = Bus::new(PathBuf::from("/nonexistent/x.sock"));
+        // A subscriber whose peer is already gone: writes must fail and the
+        // entry must be dropped instead of being retried (and leaked) forever.
+        let (dead_end, _dead_peer) = UnixStream::pair().unwrap();
+        drop(_dead_peer);
+        bus.subscribers.push(Subscriber {
+            stream: dead_end,
+            filters: None,
+        });
+        // A healthy subscriber stays subscribed and still receives events.
+        let (live_end, live_peer) = UnixStream::pair().unwrap();
+        bus.subscribers.push(Subscriber {
+            stream: live_end,
+            filters: None,
+        });
+        bus.send(env("system:t", "topic:t", "k")).unwrap();
+        assert_eq!(bus.subscribers.len(), 1, "dead subscriber pruned");
+        assert_eq!(bus.delivered, 1);
+        let mut line = String::new();
+        BufReader::new(live_peer.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.contains("bus.deliver"), "live peer got event: {line}");
     }
 }

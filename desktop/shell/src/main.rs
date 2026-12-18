@@ -73,10 +73,8 @@ fn main() {
             app.dirty = true;
         }
         if let Some(t) = &app.terminal {
-            if t.changed.swap(false, Ordering::AcqRel) {
-                if app.panel == "terminal" {
-                    app.dirty = true;
-                }
+            if t.changed.swap(false, Ordering::AcqRel) && app.panel == "terminal" {
+                app.dirty = true;
             }
         }
 

@@ -153,10 +153,36 @@ impl Store {
         let digest = manifest_digest(src).map_err(|e| vec![e])?;
         let rel = format!("{}/{}", manifest.id, manifest.version);
         let dst = self.root.join(&rel);
-        if dst.exists() {
-            fs::remove_dir_all(&dst).map_err(|e| vec![format!("reinstall failed: {e}")])?;
+        // Stage the copy next to the destination (same filesystem), then
+        // rename it into place. A failed copy only ever leaves a staging
+        // directory behind (removed below), never a half-installed or
+        // destroyed previously-working version. manifest.id is validated
+        // reverse-DNS above, so it cannot contain a path separator here.
+        let staging = self.root.join(format!(
+            ".staging-{}-{}",
+            manifest.id,
+            agentos_common::new_id()
+        ));
+        if let Err(e) = copy_dir_recursive(src, &staging) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(vec![format!("copy failed: {e}")]);
         }
-        copy_dir_recursive(src, &dst).map_err(|e| vec![format!("copy failed: {e}")])?;
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(vec![format!("install failed: {e}")]);
+            }
+        }
+        if dst.exists() {
+            if let Err(e) = fs::remove_dir_all(&dst) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(vec![format!("reinstall failed: {e}")]);
+            }
+        }
+        if let Err(e) = fs::rename(&staging, &dst) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(vec![format!("install failed: {e}")]);
+        }
         let entry = RegistryEntry {
             id: manifest.id.clone(),
             version: manifest.version.clone(),
@@ -235,12 +261,19 @@ impl Store {
         let dir = self.root.join(&e.rel_path);
         let current =
             manifest_digest(&dir).map_err(|err| format!("installed manifest unreadable: {err}"))?;
+        // Re-validate the whole installed tree too: a manifest can match
+        // its digest while a sibling file (agent.json, permissions.json)
+        // was swapped after install. Validation errors are reported, not
+        // conflated with manifest tampering.
+        let report = validate_package_dir(&dir);
         Ok(serde_json::json!({
             "id": e.id,
             "version": e.version,
             "integrity": if current == e.manifest_sha256 { "ok" } else { "TAMPERED" },
             "expected": e.manifest_sha256,
             "actual": current,
+            "package_valid": report.valid(),
+            "validation_errors": report.errors,
         }))
     }
 }
@@ -437,6 +470,43 @@ mod tests {
         assert_eq!(n, 1);
         assert!(!dir.join("agents/com.test.agent").exists());
         assert!(s.uninstall("com.test.agent", None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_detects_non_manifest_tampering_and_reinstall_is_clean() {
+        let dir = std::env::temp_dir().join(format!("agentos-apm-tamper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pkg = fixture(&dir, "com.test.agent", "1.0.0");
+        let mut s = store(&dir);
+        s.install(&pkg).unwrap();
+
+        // Corrupt a non-manifest file: manifest digest still matches, but
+        // tree re-validation must now fail.
+        let installed = dir.join("agents/com.test.agent/1.0.0");
+        fs::write(installed.join("agent.json"), "not json").unwrap();
+        let v = s.verify("com.test.agent", None).unwrap();
+        assert_eq!(v["integrity"], "ok", "manifest itself untouched: {v}");
+        assert_eq!(v["package_valid"], false);
+        assert!(!v["validation_errors"].as_array().unwrap().is_empty());
+
+        // Reinstall from the (intact) source: staged rename replaces the
+        // corrupted tree wholesale and leaves no staging directories.
+        s.install(&pkg).unwrap();
+        let v = s.verify("com.test.agent", None).unwrap();
+        assert_eq!(v["package_valid"], true);
+        let leftovers: Vec<_> = fs::read_dir(dir.join("agents"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftovers
+                .iter()
+                .all(|n| !n.to_string_lossy().starts_with(".staging-")),
+            "no staging dirs left behind: {leftovers:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

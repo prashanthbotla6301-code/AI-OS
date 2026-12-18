@@ -62,7 +62,7 @@ fn main() {
         if let Err(e) = paths.ensure_runtime_dirs().and_then(|_| {
             prepare_runtime_dir(&paths, true)
                 .and_then(|_| prepare_state_dirs(&paths, true))
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))
+                .map_err(std::io::Error::other)
         }) {
             console_println(&format!(
                 "[agentos-core] FATAL: cannot create runtime dirs: {e}"
@@ -442,7 +442,7 @@ mod autotest {
             &mut res,
             "permissions.deny-by-default",
             matches!(&d, Ok(v) if v["decision"]=="deny"),
-            format!("{}", d.map(|v| v.to_string()).unwrap_or_else(|e| e.message)),
+            d.map(|v| v.to_string()).unwrap_or_else(|e| e.message),
         );
 
         // 10: install hello.agent
@@ -605,6 +605,97 @@ mod autotest {
                 );
             }
         }
+
+        // 16: goal cancellation (Phase 2): a fresh goal can be cancelled
+        // and its non-terminal tasks are cancelled with it.
+        let goal2 = agentos_ipc::call(
+            &p.socket(agentos_common::sockets::ORCHESTRATOR),
+            "goals.submit",
+            serde_json::json!({"text":"organize my downloads folder"}),
+        );
+        let goal2_id = goal2
+            .as_ref()
+            .ok()
+            .and_then(|v| v["goal"]["id"].as_str().map(str::to_string));
+        let cancel = goal2_id.as_ref().map(|id| {
+            agentos_ipc::call(
+                &p.socket(agentos_common::sockets::ORCHESTRATOR),
+                "goals.cancel",
+                serde_json::json!({"id": id}),
+            )
+        });
+        let cancel_ok = matches!(
+            &cancel,
+            Some(Ok(v)) if v["goal"]["status"]=="Cancelled"
+                && v["cancelled_tasks"].as_u64().unwrap_or(0) >= 1
+        );
+        check(
+            &mut res,
+            "orchestrator.goal-cancel",
+            cancel_ok,
+            cancel
+                .map(|r| r.map(|v| v.to_string()).unwrap_or_else(|e| e.message))
+                .unwrap_or_else(|| "goal submit failed".into()),
+        );
+
+        // 17: suspend/resume the hello agent started in step 11. Suspend
+        // must land in Suspended; resume must re-check permissions and
+        // return it to Running.
+        let suspend = agentos_ipc::call(
+            &p.socket(agentos_common::sockets::RUNTIME),
+            "agents.suspend",
+            serde_json::json!({"id":"com.agentos.hello"}),
+        );
+        check(
+            &mut res,
+            "runtime.suspend-hello",
+            matches!(&suspend, Ok(v) if v["state"]=="Suspended"),
+            suspend.map(|v| v.to_string()).unwrap_or_else(|e| e.message),
+        );
+        let resume = agentos_ipc::call(
+            &p.socket(agentos_common::sockets::RUNTIME),
+            "agents.resume",
+            serde_json::json!({"id":"com.agentos.hello"}),
+        );
+        check(
+            &mut res,
+            "runtime.resume-hello",
+            matches!(&resume, Ok(v) if v["state"]=="Running"),
+            resume.map(|v| v.to_string()).unwrap_or_else(|e| e.message),
+        );
+
+        // 18: expiring grant wiring: a future-expiry grant allows, and
+        // revoking it denies again (deny-by-default restored).
+        let expiry = agentos_common::now_ms() + 60_000;
+        let grant = agentos_ipc::call(
+            &p.socket(agentos_common::sockets::PERMISSIONS),
+            "grants.grant",
+            serde_json::json!({"subject":"com.agentos.netdemo","permission":"network","access":"write","expires_at_ms":expiry}),
+        );
+        let allowed = agentos_ipc::call(
+            &p.socket(agentos_common::sockets::PERMISSIONS),
+            "permissions.check",
+            serde_json::json!({"subject":"com.agentos.netdemo","permission":"network","access":"write"}),
+        );
+        let _ = agentos_ipc::call(
+            &p.socket(agentos_common::sockets::PERMISSIONS),
+            "grants.revoke",
+            serde_json::json!({"subject":"com.agentos.netdemo","permission":"network"}),
+        );
+        let denied_again = agentos_ipc::call(
+            &p.socket(agentos_common::sockets::PERMISSIONS),
+            "permissions.check",
+            serde_json::json!({"subject":"com.agentos.netdemo","permission":"network","access":"write"}),
+        );
+        let expiry_ok = grant.is_ok()
+            && matches!(&allowed, Ok(v) if v["decision"]=="allow")
+            && matches!(&denied_again, Ok(v) if v["decision"]=="deny");
+        check(
+            &mut res,
+            "permissions.grant-expiry-wiring",
+            expiry_ok,
+            format!("grant={grant:?} allowed={allowed:?} denied={denied_again:?}"),
+        );
 
         console_println(&format!(
             "[AGENTOS-TEST] RESULT: {}/{} PASSED",

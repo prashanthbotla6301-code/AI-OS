@@ -2,6 +2,7 @@
 name = "agent-package-manager"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "AgentOS agent package manager (.agent format): validation, install/uninstall, integrity registry"
 
 [[bin]]

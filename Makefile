@@ -31,6 +31,12 @@ dev-env:
 check:
 	@./scripts/check.sh
 
+clippy:
+	@cargo clippy --workspace --all-targets --locked -- -D warnings
+
+license:
+	@python3 scripts/license_check.py
+
 test:
 	@./scripts/test.sh
 

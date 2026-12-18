@@ -80,8 +80,11 @@ def spdx_allowed(expr):
     """Evaluate a simple SPDX expression against the allowlist.
 
     Handles parentheses, AND, OR, and `WITH <exception>` suffixes, which is
-    all the shapes present in permissively-licensed Rust crates.
+    all the shapes present in permissively-licensed Rust crates. Legacy
+    crates.io metadata used `MIT/Apache-2.0` (slash = OR); no valid SPDX
+    identifier contains `/`, so normalize it before splitting.
     """
+    expr = expr.replace("/", " OR ")
     expr = _strip_outer_parens(expr)
     or_parts = _split_top_level(expr, "OR")
     if len(or_parts) > 1:
@@ -124,7 +127,7 @@ def main():
         label = f"{name} {version}"
         if pkg["id"] in workspace_members:
             # Our own crates must remain MIT OR Apache-2.0 (either order).
-            normalized = license_expr.replace(" ", "")
+            normalized = " ".join(license_expr.split())
             if normalized not in ("MIT OR Apache-2.0", "Apache-2.0 OR MIT"):
                 failures.append(
                     f"{label}: workspace crate license is {license_expr!r}, "
