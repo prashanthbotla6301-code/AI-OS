@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security policy & private vulnerability reporting
+    url: https://github.com/prashanthbotla6301-code/AI-OS/blob/main/SECURITY.md
+    about: Please read this before reporting a vulnerability — do not open a public issue with exploit details.
+  - name: Support & documentation map
+    url: https://github.com/prashanthbotla6301-code/AI-OS/blob/main/SUPPORT.md
+    about: Where to find build/boot/architecture/security docs and how to get help.

@@ -1,0 +1,62 @@
+name: Build AgentOS ISO and optionally boot-test it
+description: >-
+  Installs host prerequisites, builds the ISO with scripts/build-iso.sh
+  (pinned kernel included), and optionally runs the headless QEMU
+  BIOS+UEFI boot test (scripts/boot-test.sh). Shared by the image and
+  release workflows so the two can never drift apart.
+
+inputs:
+  boot-test:
+    description: "Run make boot-test (BIOS + UEFI QEMU acceptance boots)"
+    required: false
+    default: "true"
+  upload-name:
+    description: "Artifact name for the ISO upload"
+    required: false
+    default: "agentos-iso"
+
+runs:
+  using: composite
+  steps:
+    - name: Install host prerequisites
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          bc bison build-essential busybox cpio curl flex \
+          grub-common grub-efi-amd64-bin grub-pc-bin \
+          libelf-dev libncurses-dev libssl-dev mtools musl-tools \
+          ovmf pkg-config qemu-system-x86 qemu-utils \
+          xorriso xz-utils
+
+    - name: Install Rust toolchain (pinned by rust-toolchain.toml)
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, pinned 2026-12-18
+      with:
+        toolchain: "1.88.0"
+
+    - name: Build ISO
+      shell: bash
+      run: make iso
+
+    - name: Upload ISO artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: ${{ inputs.upload-name }}
+        path: |
+          build/agentos.iso
+          build/agentos.iso.sha256
+        retention-days: 30
+
+    - name: Boot-test in QEMU (BIOS + UEFI)
+      if: ${{ inputs.boot-test == 'true' }}
+      shell: bash
+      run: make boot-test
+
+    - name: Upload boot-test serial logs
+      if: ${{ always() && inputs.boot-test == 'true' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: boot-test-serial-logs
+        path: build/test/
+        retention-days: 30
+        if-no-files-found: ignore

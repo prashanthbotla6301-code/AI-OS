@@ -2,14 +2,16 @@ SHELL := /bin/sh
 
 ROOT := $(CURDIR)
 
-.PHONY: help setup dev-env check test components kernel initramfs image iso build qemu boot-test clean
+.PHONY: help setup dev-env check clippy license test components kernel initramfs image iso build qemu boot-test clean
 
 help:
 	@printf '%s\n' \
 	  'AgentOS v0.1.0-dev build targets:' \
 	  '  make setup      Install Debian/Ubuntu host prerequisites' \
 	  '  make dev-env    Validate the local Rust/JSON development environment' \
-	  '  make check      Run Rust checks and shell validation' \
+	'  make check      Run fmt/clippy/cargo/license checks and shell validation' \
+	'  make clippy     Run cargo clippy with warnings denied' \
+	'  make license    Check dependency licenses against the allowlist' \
 	  '  make test       Run unit, schema, and dev-service integration tests' \
 	  '  make components Build all AgentOS Rust binaries' \
 	  '  make kernel     Build the pinned Linux kernel (or use AGENTOS_KERNEL_IMAGE)' \

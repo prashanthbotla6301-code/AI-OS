@@ -1,0 +1,5 @@
+# AgentOS ownership. CODEOWNERS requests review from the maintainer on
+# every pull request touching the repository. Adjust expert areas here as
+# the maintainer team grows (see GOVERNANCE.md).
+
+* @prashanthbotla6301-code

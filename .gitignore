@@ -13,8 +13,15 @@
 .vscode/
 .idea/
 
-# Local toolchain overrides
+# Local toolchain overrides and credentials (never commit secrets)
 .env
+.env.*
+*.key
+*.pem
+*.p12
+id_rsa*
+id_ed25519*
+.gnupg/
 
 __pycache__/
 *.py[cod]

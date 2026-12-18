@@ -28,4 +28,6 @@ PY
 
 "$CARGO_BIN" fmt --all -- --check
 "$CARGO_BIN" check --workspace --all-targets --locked
-printf '%s\n' 'check: formatting and Rust workspace checks passed'
+"$CARGO_BIN" clippy --workspace --all-targets --locked -- -D warnings
+python3 scripts/license_check.py
+printf '%s\n' 'check: formatting, Rust workspace, clippy, and license checks passed'

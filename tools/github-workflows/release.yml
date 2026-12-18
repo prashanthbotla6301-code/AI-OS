@@ -1,0 +1,104 @@
+name: Release
+
+# Publishes a GitHub release ONLY when a version tag (v*) is pushed.
+# Manual runs (workflow_dispatch) build and boot-test the ISO and upload
+# workflow artifacts, but never create a release.
+#
+# A release is created only from an image that passed the QEMU BIOS+UEFI
+# boot test in this same run. Tags containing "-" (e.g. v0.1.0-dev.1) are
+# published as GitHub prereleases. Untested binaries are never published.
+#
+# Maintainer checklist before tagging:
+#   1. CHANGELOG.md [Unreleased] is complete and accurate.
+#   2. CI + image workflows are green on the tag commit.
+#   3. Bump versions consistently: Cargo workspace, agentos-common
+#      VERSION, rootfs/etc/agentos/version, rootfs/etc/os-release,
+#      scripts/build-iso.sh menuentry, README.
+#   4. Push the tag: git tag vX.Y.Z && git push origin vX.Y.Z
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # only this workflow may create releases
+
+jobs:
+  release:
+    name: Build, boot-test, and (on tags) publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build ISO and boot-test in QEMU
+        uses: ./.github/actions/build-boot
+        with:
+          boot-test: "true"
+          upload-name: "agentos-release-iso"
+
+      - name: Generate SBOM and checksum manifest
+        shell: bash
+        run: |
+          mkdir -p sbom
+          cargo metadata --locked --format-version 1 > sbom/cargo-metadata.json
+          cargo tree --locked --prefix none > sbom/cargo-tree.txt
+          git rev-parse HEAD > sbom/source.commit
+          (cd build && sha256sum agentos.iso > SHA256SUMS)
+          cat build/SHA256SUMS
+          cat sbom/cargo-tree.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agentos-release-files
+          path: |
+            build/agentos.iso
+            build/agentos.iso.sha256
+            build/SHA256SUMS
+            sbom/
+          retention-days: 90
+
+      - name: Create GitHub release
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body: |
+            ## AgentOS ${{ github.ref_name }} (development release)
+
+            > **Experimental.** AgentOS is a pre-1.0 AI-native operating
+            > system under active development. Agent package code does not
+            > execute yet, consoles auto-login as root for bring-up, and
+            > permission grants are not yet backed by authenticated consent.
+            > Do not use this build for real user data or third-party agents.
+            > See `docs/security.md` in the repository.
+
+            This release was built from commit ${{ github.sha }} and passed
+            the headless QEMU BIOS + UEFI boot test in the release workflow
+            (serial logs are attached to the workflow run).
+
+            ### Files
+            - `agentos.iso` — bootable BIOS+UEFI image
+            - `agentos.iso.sha256`, `SHA256SUMS` — SHA-256 checksums
+            - `sbom/cargo-metadata.json`, `sbom/cargo-tree.txt` — dependency inventory
+
+            ### Verify
+            ```sh
+            sha256sum -c SHA256SUMS
+            ```
+
+            ### Install / boot
+            See the repository README (`make qemu`, `make boot-test`).
+            Full notes: `CHANGELOG.md`.
+          files: |
+            build/agentos.iso
+            build/agentos.iso.sha256
+            build/SHA256SUMS
+            sbom/cargo-metadata.json
+            sbom/cargo-tree.txt
+            sbom/source.commit
