@@ -1,15 +1,8 @@
 name: Dependency security audit
 
-# Runs cargo-audit (RustSec) against Cargo.lock. Triggered weekly, manually,
-# and on changes to dependency manifests, so a newly disclosed advisory in
-# a pinned crate surfaces even when no code changes. A failure here means
-# "Cargo.lock pins a crate with a known advisory" — fix by updating the
-# dependency (`cargo update -p <crate>`, review the diff, re-run CI).
-
 on:
   workflow_dispatch:
   schedule:
-    # Mondays 06:00 UTC
     - cron: "0 6 * * 1"
   pull_request:
     paths:
@@ -32,12 +25,16 @@ jobs:
   audit:
     name: cargo audit (RustSec advisories)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install audit toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Install cargo-audit
+        run: cargo +stable install cargo-audit --version 0.23.0 --locked
 
       - name: Audit Cargo.lock
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo +stable audit --file Cargo.lock
